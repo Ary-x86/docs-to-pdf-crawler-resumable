@@ -1,6 +1,8 @@
 const puppeteer = require('puppeteer');
 const fs = require('fs').promises;
 const path = require('path');
+const { spawn } = require('child_process');
+const readlinePromises = require('readline/promises');
 const { PDFDocument } = require('pdf-lib');
 const yargs = require('yargs/yargs');
 const { hideBin } = require('yargs/helpers');
@@ -15,11 +17,199 @@ class DocsCrawler {
         this.excludePatterns = options.exclude || [];
         this.selector = options.selector || 'main, article, .content, .documentation, body';
         this.waitTime = options.wait || 1000;
-        
+
+        // --- Resumable cache options (this fork) ---
+        // --use-cache [spec]  reuse existing temp PDFs instead of re-rendering.
+        //   spec: undefined/"" / "all" => every depth; "1,4" => depths 1 and 4;
+        //         "2-5" => depths 2..5; "1,3-5" => a mix. Depths outside the spec
+        //         are rendered fresh (and warned about, like the default mode).
+        const rawUseCache = options['use-cache'];
+        this.useCacheEnabled = rawUseCache !== undefined;
+        this.useCacheSpec = this.useCacheEnabled ? this.parseDepthSpec(rawUseCache) : null;
+        // --smart  interactive: compare live page vs cached PDF and choose per
+        //   page / per depth / for all remaining pages.
+        this.smart = !!options.smart;
+        // Keep temp-pdfs/ so renders can be reused on later runs. Implied by the
+        // cache modes (deleting a cache you just used/created makes no sense).
+        this.keepTemp = !!options['keep-temp'] || this.useCacheEnabled || this.smart;
+
+        // Cache bookkeeping / interactive decision state
+        this.cacheRegenerated = []; // {file, time} existing cache that was re-rendered
+        this.cacheReused = [];      // {file, time} existing cache that was kept
+        this.smartGlobalDecision = null;        // 'cached' | 'new'  (applies to all)
+        this.smartDepthDecisions = new Map();   // depth -> 'cached' | 'new'
+
         this.visitedUrls = new Set();
         this.urlsToVisit = [];
         this.pdfPaths = [];
         this.outputDir = path.join(__dirname, 'temp-pdfs');
+    }
+
+    // Parse a depth spec string ("all" | "1,4" | "2-5" | "1,3-5") into
+    // { all: boolean, set: Set<number> }.
+    parseDepthSpec(spec) {
+        const s = (spec === '' || spec === true || spec === undefined)
+            ? 'all'
+            : String(spec).trim().toLowerCase();
+        if (s === 'all' || s === '') return { all: true, set: new Set() };
+
+        const set = new Set();
+        for (const part of s.split(',')) {
+            const t = part.trim();
+            if (!t) continue;
+            if (t.includes('-')) {
+                let [a, b] = t.split('-').map(x => parseInt(x, 10));
+                if (Number.isNaN(a) || Number.isNaN(b)) continue;
+                if (a > b) [a, b] = [b, a];
+                for (let i = a; i <= b; i++) set.add(i);
+            } else {
+                const n = parseInt(t, 10);
+                if (!Number.isNaN(n)) set.add(n);
+            }
+        }
+        return { all: false, set };
+    }
+
+    depthInCacheSpec(depth) {
+        if (!this.useCacheSpec) return false;
+        return this.useCacheSpec.all || this.useCacheSpec.set.has(depth);
+    }
+
+    async fileExists(p) {
+        try { await fs.access(p); return true; } catch { return false; }
+    }
+
+    // Human-readable timestamp: DD-MM-YYYY HH:MM:SS
+    formatTimestamp(date) {
+        const p = n => String(n).padStart(2, '0');
+        return `${p(date.getDate())}-${p(date.getMonth() + 1)}-${date.getFullYear()} `
+            + `${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`;
+    }
+
+    // Open a URL or local file in the OS default application (best effort).
+    openExternally(target) {
+        let cmd, args;
+        if (process.platform === 'darwin') { cmd = 'open'; args = [target]; }
+        else if (process.platform === 'win32') { cmd = 'cmd'; args = ['/c', 'start', '', target]; }
+        else { cmd = 'xdg-open'; args = [target]; }
+        try {
+            const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+            child.on('error', () => { /* opener missing – ignore */ });
+            child.unref();
+        } catch (e) { /* ignore */ }
+    }
+
+    // Decide whether to (re)render a page or reuse its cached temp PDF.
+    // Returns 'render' or 'reuse'. Also records warnings/reuse for the summary
+    // and drives the interactive prompt in --smart mode.
+    async resolveCacheAction({ url, depth, pdfPath, fileName }) {
+        const cached = await this.fileExists(pdfPath);
+        if (!cached) return 'render';
+
+        const mtime = (await fs.stat(pdfPath)).mtime;
+        const ts = this.formatTimestamp(mtime);
+
+        // Interactive mode
+        if (this.smart) {
+            let decision = this.smartGlobalDecision
+                || this.smartDepthDecisions.get(depth)
+                || null;
+            if (!decision) {
+                decision = await this.promptSmartDecision(url, depth, pdfPath, fileName, ts);
+            }
+            if (decision === 'cached') {
+                console.log(`  ↳ Using CACHED version: ${fileName} (${ts})`);
+                this.cacheReused.push({ file: fileName, time: ts });
+                return 'reuse';
+            }
+            console.log(`  ↳ Rendering NEW version (overwriting cache): ${fileName}`);
+            return 'render';
+        }
+
+        // Non-interactive reuse for the selected depths
+        if (this.useCacheEnabled && this.depthInCacheSpec(depth)) {
+            console.log(`  ♻ Using cached PDF: ${fileName} (${ts})`);
+            this.cacheReused.push({ file: fileName, time: ts });
+            return 'reuse';
+        }
+
+        // Default (or --use-cache for a depth outside the spec): regenerate + warn
+        console.log(`  ⚠ Cached temp PDF already exists → regenerating: ${fileName} (previously rendered ${ts})`);
+        this.cacheRegenerated.push({ file: fileName, time: ts });
+        return 'render';
+    }
+
+    // Interactive prompt for --smart mode. Opens the live page and the cached
+    // PDF for comparison, then asks what to use and at what scope.
+    async promptSmartDecision(url, depth, pdfPath, fileName, ts) {
+        if (!process.stdin.isTTY) {
+            console.log('  ⚠ --smart needs an interactive terminal; no TTY detected → rendering fresh.');
+            return 'new';
+        }
+
+        this.openExternally(url);       // live page in the default browser
+        this.openExternally(pdfPath);   // cached PDF in the default viewer
+
+        const menu =
+            '\n────────────────────────────────────────────────────────────\n' +
+            '⚠  A cached version already exists for this page.\n' +
+            `   URL:    ${url}\n` +
+            `   Depth:  ${depth}\n` +
+            `   Cached: ${fileName}\n` +
+            `           (rendered ${ts})\n\n` +
+            '   Opened for you to compare:\n' +
+            '     • the LIVE page in your web browser\n' +
+            '     • the CACHED PDF in your default viewer\n\n' +
+            '   What should I use?\n' +
+            '     [n]   NEW    – re-render        (this page only)   [default]\n' +
+            '     [c]   CACHED – keep cached      (this page only)\n' +
+            `     [nd]  NEW    – for every page at THIS depth (${depth})\n` +
+            `     [cd]  CACHED – for every page at THIS depth (${depth})\n` +
+            '     [N]   NEW    – for ALL remaining pages\n' +
+            '     [C]   CACHED – for ALL remaining pages\n' +
+            '   Choice [n/c/nd/cd/N/C] (default n): ';
+
+        const rl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout });
+        let choice = null;
+        try {
+            let prompt = menu;
+            while (!choice) {
+                const ans = (await rl.question(prompt)).trim();
+                if (ans === '' || ans === 'n') choice = { scope: 'page', use: 'new' };
+                else if (ans === 'c') choice = { scope: 'page', use: 'cached' };
+                else if (ans === 'N') choice = { scope: 'global', use: 'new' };
+                else if (ans === 'C') choice = { scope: 'global', use: 'cached' };
+                else if (ans.toLowerCase() === 'nd') choice = { scope: 'depth', use: 'new' };
+                else if (ans.toLowerCase() === 'cd') choice = { scope: 'depth', use: 'cached' };
+                else {
+                    prompt = '   Please enter one of: n, c, nd, cd, N, C : ';
+                }
+            }
+        } finally {
+            rl.close();
+        }
+
+        if (choice.scope === 'global') {
+            this.smartGlobalDecision = choice.use;
+            console.log(`  → Applying "${choice.use}" to ALL remaining pages.`);
+        } else if (choice.scope === 'depth') {
+            this.smartDepthDecisions.set(depth, choice.use);
+            console.log(`  → Applying "${choice.use}" to every page at depth ${depth}.`);
+        }
+        return choice.use;
+    }
+
+    // End-of-run summary of cache hits.
+    printCacheSummary() {
+        if (this.cacheRegenerated.length) {
+            console.log('\n⚠  Pre-existing cached temp PDFs were found and regenerated');
+            console.log('   (run again with --use-cache or --smart to reuse them next time):');
+            console.log('   ' + this.cacheRegenerated.map(e => `${e.file} (${e.time})`).join(', '));
+        }
+        if (this.cacheReused.length) {
+            console.log(`\n♻  Reused ${this.cacheReused.length} cached temp PDF(s):`);
+            console.log('   ' + this.cacheReused.map(e => `${e.file} (${e.time})`).join(', '));
+        }
     }
 
     extractDomain(url) {
@@ -161,10 +351,19 @@ class DocsCrawler {
                         }
                     });
 
-                    // Generate PDF for current page
+                    // Generate PDF for current page (unless a cached one is reused)
                     const pdfFileName = this.urlToFileName(currentUrl);
                     const pdfPath = path.join(this.outputDir, pdfFileName);
-                    
+
+                    const action = await this.resolveCacheAction({
+                        url: currentUrl,
+                        depth: currentDepth,
+                        pdfPath,
+                        fileName: pdfFileName
+                    });
+
+                    // Only (re-)render the page when we're not reusing a cached PDF.
+                    if (action === 'render') {
                     // Add custom CSS to improve PDF rendering
                     await page.addStyleTag({
                         content: `
@@ -208,9 +407,12 @@ class DocsCrawler {
                             left: '20mm'
                         }
                     });
-                    
-                    this.pdfPaths.push({ url: currentUrl, path: pdfPath, depth: currentDepth });
+
                     console.log(`✓ Generated PDF: ${pdfFileName}`);
+                    } // end if (action === 'render')
+
+                    // Include the page (freshly rendered or reused cache) in the merge.
+                    this.pdfPaths.push({ url: currentUrl, path: pdfPath, depth: currentDepth });
 
                 } catch (error) {
                     console.error(`✗ Error processing ${currentUrl}:`, error.message);
@@ -351,9 +553,13 @@ class DocsCrawler {
         await fs.writeFile(outputPath, mergedPdfBytes);
         
         console.log(`\n✅ Merged PDF saved as: ${outputPath}`);
-        
-        // Cleanup temporary PDFs
-        await this.cleanup();
+
+        // Cleanup temporary PDFs (kept when caching so they can be reused later)
+        if (this.keepTemp) {
+            console.log('\n📁 Keeping temporary PDFs in temp-pdfs/ (--keep-temp / cache mode).');
+        } else {
+            await this.cleanup();
+        }
     }
 
     async cleanup() {
@@ -380,13 +586,15 @@ class DocsCrawler {
         await this.init();
         await this.crawlAndGeneratePDFs();
         await this.mergePDFs();
-        
+        this.printCacheSummary();
+
         console.log('\n✨ Process completed!');
     }
 }
 
 // CLI setup
-const argv = yargs(hideBin(process.argv))
+function buildArgv() {
+    return yargs(hideBin(process.argv))
     .usage('Usage: $0 --url <url> [options]')
     .option('url', {
         alias: 'u',
@@ -429,15 +637,37 @@ const argv = yargs(hideBin(process.argv))
         type: 'number',
         default: 1000
     })
+    .option('use-cache', {
+        describe: 'Reuse existing temp PDFs instead of re-rendering. Optionally limit to depths: "all" (default), a list ("1,4"), a range ("2-5"), or a mix ("1,3-5"). Depths outside the spec are rendered fresh. Implies --keep-temp.',
+        type: 'string'
+    })
+    .option('smart', {
+        describe: 'Interactive cache mode: for each page that already has a cached temp PDF, open the live page + cached PDF and ask whether to use the cached or a freshly rendered version — per page, per depth, or for all remaining pages. Implies --keep-temp.',
+        type: 'boolean',
+        default: false
+    })
+    .option('keep-temp', {
+        describe: 'Do not delete temp-pdfs/ after merging (needed to reuse renders on later runs). Implied by --use-cache and --smart.',
+        type: 'boolean',
+        default: false
+    })
     .example('$0 --url https://docs.example.com', 'Crawl documentation starting from the given URL')
     .example('$0 --url https://docs.example.com --include /api/ /guides/', 'Only crawl URLs containing /api/ or /guides/')
     .example('$0 --url https://docs.example.com --exclude /blog/ /forum/', 'Exclude blog and forum pages')
     .example('$0 --url https://docs.example.com --depth 3 --output my-docs.pdf', 'Limit depth and specify output name')
+    .example('$0 --url https://docs.example.com --use-cache', 'Reuse every existing temp PDF; only render pages not cached yet')
+    .example('$0 --url https://docs.example.com --use-cache 0-1', 'Reuse cached temp PDFs for depths 0 and 1 only; render the rest')
+    .example('$0 --url https://docs.example.com --smart', 'Interactively choose cached vs freshly rendered for each already-cached page')
     .help()
     .argv;
+}
 
-// Run the crawler
-(async () => {
-    const crawler = new DocsCrawler(argv);
-    await crawler.run();
-})().catch(console.error);
+// Run the crawler only when invoked directly (so the class can be imported/tested).
+if (require.main === module) {
+    (async () => {
+        const crawler = new DocsCrawler(buildArgv());
+        await crawler.run();
+    })().catch(console.error);
+}
+
+module.exports = { DocsCrawler };
