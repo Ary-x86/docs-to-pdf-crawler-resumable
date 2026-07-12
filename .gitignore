@@ -7,6 +7,12 @@ node_modules/
 # Temporary files
 temp-pdfs/
 
+# Generated output folder
+output/
+
+# Local helper note (kept locally, not part of the project)
+OPEN README FOR THE COMMAND
+
 # OS files
 .DS_Store
 Thumbs.db
